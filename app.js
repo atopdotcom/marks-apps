@@ -37,8 +37,12 @@ function running(app){
 function setPill(el,value){
  el.textContent=value;el.className='pill '+(value==='Up to date'?'good':value==='Update available'?'warn':'neutral');
 }
+function reminderStatus(){
+ try{const data=JSON.parse(localStorage.getItem('card-editor-v2')||'null');if(!data||data.version!==2||!globalThis.CardModel)return 'Reminders: not observed';const count=CardModel.active(data).length;return count?count+' due reminder'+(count===1?'':'s'):'No due reminders'}catch{return 'Reminders: not observed'}
+}
 function renderApp(app){
  const s=state.get(app.id)||{}, actual=running(app);
+ if(app.id==='cards')$('reminder-status').textContent=reminderStatus();
  $('run-'+app.id).textContent=actual||'Not observed';
  $('off-'+app.id).textContent=s.offline||'Not observed';
  $('pub-'+app.id).textContent=s.latest||'Not verified';
@@ -52,6 +56,7 @@ function build(){
  for(const app of C.apps){
   const card=document.createElement('article');card.className='app';
   card.innerHTML='<div class="app-top"><div class="glyph" aria-hidden="true">'+(app.id==='balda'?'Б':'▤')+'</div><h2>'+app.name+'</h2><span id="status-'+app.id+'" class="pill neutral">Checking…</span></div><div class="versions"><div><span>Running version</span><strong id="run-'+app.id+'">Not observed</strong></div><div><span>Offline version</span><strong id="off-'+app.id+'">Not observed</strong></div><div><span>Published version</span><strong id="pub-'+app.id+'">Not verified</strong></div></div><div class="actions"><button id="open-'+app.id+'">Open app</button></div><p class="note" id="note-'+app.id+'"></p>';
+  if(app.id==='cards'){const badge=document.createElement('p');badge.id='reminder-status';badge.className='note';badge.setAttribute('role','status');badge.textContent='Reminders: not observed';card.append(badge)}
   $('apps').append(card);
   $('open-'+app.id).addEventListener('click',()=>{
    const s=state.get(app.id)||{}, local=running(app)||s.offline;
@@ -122,3 +127,4 @@ async function init(){
  await check();
 }
 init();
+

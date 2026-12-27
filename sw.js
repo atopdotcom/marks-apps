@@ -26,7 +26,10 @@ self.addEventListener('activate',e=>e.waitUntil((async()=>{
  await self.clients.claim();
 })()));
 self.addEventListener('fetch',e=>{
- const u=new URL(e.request.url);if(e.request.method!=='GET'||!u.href.startsWith(scope))return;
+ const u=new URL(e.request.url);if(e.request.method!=='GET')return;
+ const modelURL=new URL('../manuscript-cards/model.js',scope).href;
+ if(u.href===modelURL){e.respondWith(fetch(e.request).catch(async()=>{const keys=(await caches.keys()).filter(k=>k.startsWith('manuscript-cards-release-')).sort().reverse();for(const k of keys){const r=await (await caches.open(k)).match(modelURL);if(r)return r}return Response.error()}));return}
+ if(!u.href.startsWith(scope))return;
  if(u.searchParams.has('launcher-check')){e.respondWith(fetch(e.request));return}
  const rel=u.pathname.slice(new URL(scope).pathname.length);
  const f=e.request.mode==='navigate'&&(rel===''||rel==='index.html')?'index.html':rel;
@@ -43,3 +46,4 @@ self.addEventListener('message',e=>{
   if(type==='ROLLBACK'){const p=await prior(await selected());reply({ok:!!p&&await setSelected(p)})}
  })());
 });
+

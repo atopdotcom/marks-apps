@@ -12,3 +12,7 @@ Independent application entry point, stage 1. Publish via GitHub Pages (main, ro
 - Version history: retain latest five stable backup branches plus permanent baseline where applicable; existing apps preserved on backup/pre-launcher-20261227. Balda main at 133938f3a2eb656729769098e9a1d236858165fa, Cards main at fb9d3f3d5919ef8ff1a3ff8655e529a3b3cbced9.
 - Before each new release: create a backup branch at prior stable commit; update release.js, test, deploy, verify published version; only prune ordinary backups after five newer verified backups exist.
 - Test: node --test core.test.cjs. Physical Windows/iPhone/iPad checks require those devices.
+
+
+## Stage 2 reminder integration candidate
+The Card Editor card receives a due-reminder count computed from its same-origin v2 working copy using the Card Editor's authoritative model.js. No separate count is stored and no card content is sent. If the local copy or model is not observable (for example isolated iOS PWA storage), status is unknown. No change to Balda. This branch must only be deployed after Card Editor v2 is deployed and verified.
