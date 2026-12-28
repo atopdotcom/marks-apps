@@ -1,124 +1,153 @@
 'use strict';
-const C=LauncherCore, $=id=>document.getElementById(id);
-const version=C.valid(globalThis.MARKS_APPS_VERSION);
-const state=new Map(), opened=new Map();
-let busy=false, registration=null, installEvent=null, lastSelf=null;
-const ownScope=new URL('./',location.href);
-const own={id:'launcher',url:ownScope.href,source:'release.js'};
-function workerMessage(worker,type,timeout=2500){
+const C=MarksCore,$=id=>document.getElementById(id),frames=new Map(),observed=new Map(),pending=new Map();
+let page='home',sequence=0,workerRegistration=null,activateRequested=false,shellInfo=null,shellFailure=false;
+const color={normal:'green',pending:'amber',busy:'amber',error:'red',conflict:'red',unknown:'gray'};
+function element(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
+function addEventRow(entry){
+ const list=$('events');list.prepend(element('li',new Date(entry.time).toLocaleString()+' · '+entry.device+' · '+entry.id+' · '+entry.message));
+ while(list.children.length>100)list.lastChild.remove();
+}
+let historyEntries=[];
+try{
+ const saved=JSON.parse(sessionStorage.getItem('marks-activity-v1')||'[]');
+ if(Array.isArray(saved))historyEntries=saved.filter(e=>e&&typeof e.time==='string'&&typeof e.id==='string'&&typeof e.message==='string'&&typeof e.device==='string').slice(-100);
+}catch{}
+historyEntries.forEach(addEventRow);
+function log(id,message){
+ const entry={time:new Date().toISOString(),device:navigator.userAgentData?.platform||navigator.platform||'This device',id,message};
+ historyEntries.push(entry);historyEntries=historyEntries.slice(-100);addEventRow(entry);
+ try{sessionStorage.setItem('marks-activity-v1',JSON.stringify(historyEntries))}catch{}
+}
+function show(id){
+ page=id;
+ for(const name of ['home','settingsPanel','activityPanel'])$(name).hidden=name!==id;
+ for(const [key,frame] of frames)frame.hidden=key!==id;
+ for(const b of $('navigation').children){
+  if(b.dataset.id===id)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
+ }
+ if(C.modules.some(m=>m.id===id)){
+  if(!frames.has(id)){
+   const mod=C.modules.find(m=>m.id===id),f=document.createElement('iframe');
+   f.title=mod.name;f.src=new URL(mod.path,location.href).href;frames.set(id,f);
+   f.addEventListener('load',()=>void refresh(id));$('frames').append(f);
+  }
+  frames.get(id).hidden=false;void refresh(id);
+ }
+ if(id==='activityPanel')void refreshAll();
+}
+function request(id,type){
  return new Promise(resolve=>{
-  if(!worker)return resolve(null);
-  const ch=new MessageChannel(); const timer=setTimeout(()=>{ch.port1.close();resolve(null)},timeout);
-  ch.port1.onmessage=e=>{clearTimeout(timer);ch.port1.close();resolve(e.data)};
-  try{worker.postMessage({type},[ch.port2])}catch{clearTimeout(timer);ch.port1.close();resolve(null)}
+  const frame=frames.get(id);if(!frame?.contentWindow)return resolve(null);
+  const n=++sequence,t=setTimeout(()=>{pending.delete(n);resolve(null)},5000);
+  pending.set(n,{id,resolve,t});
+  frame.contentWindow.postMessage({protocol:1,type,request:n},location.origin);
  });
 }
-async function published(app){
- try{
-  const url=new URL(app.source,app.url);url.searchParams.set('launcher-check',Date.now());
-  const ctl=new AbortController(); const timer=setTimeout(()=>ctl.abort(),8000); let r; try{r=await fetch(url,{cache:'no-store',signal:ctl.signal})}finally{clearTimeout(timer)}
-  if(!r.ok) return null;return C.parse(app.id,await r.text());
- }catch{return null}
+window.addEventListener('message',e=>{
+ if(e.origin!==location.origin||e.data?.protocol!==1||e.data.type!=='RESPONSE')return;
+ const p=pending.get(e.data.request);
+ if(!p||e.source!==frames.get(p.id)?.contentWindow)return;
+ clearTimeout(p.t);pending.delete(e.data.request);p.resolve(e.data.result);
+});
+async function refresh(id){
+ const result=await request(id,'STATUS'),s=C.validate(result,id),old=observed.get(id);
+ observed.set(id,s?{...s,checked:new Date().toISOString()}:null);
+ if(s&&(!old||old.state!==s.state||old.update!==s.update))log(id,s.state+' · updates '+s.update);
+ paint();
 }
-async function offline(app){
- try{
-  if(!('serviceWorker' in navigator)||new URL(app.url).origin!==location.origin)return null;
-  const r=await navigator.serviceWorker.getRegistration(app.url);
-  if(!r||r.scope!==app.url||!r.active)return null;
-  return app.id==='balda'?C.baldaWorker(r.active.scriptURL):C.valid((await workerMessage(r.active,'GET_RELEASE'))?.version);
- }catch{return null}
-}
-function running(app){
- try{
-  const w=opened.get(app.id);if(!w||w.closed||!w.location.href.startsWith(app.url))return null;
-  return app.id==='balda'?C.valid(w.document.querySelector('meta[name="balda-version"]')?.content):C.valid(w.MANUSCRIPT_VERSION);
- }catch{return null}
-}
-function setPill(el,value){
- el.textContent=value;el.className='pill '+(value==='Up to date'?'good':value==='Update available'?'warn':'neutral');
-}
-function renderApp(app){
- const s=state.get(app.id)||{}, actual=running(app);
- $('run-'+app.id).textContent=actual||'Not observed';
- $('off-'+app.id).textContent=s.offline||'Not observed';
- $('pub-'+app.id).textContent=s.latest||'Not verified';
- let label=C.status(actual,s.latest);
- if(!actual&&s.offline&&s.latest)label=s.offline<s.latest?'Update available':s.offline===s.latest?'Offline build current':'Offline build newer';
- setPill($('status-'+app.id),label);
- $('open-'+app.id).textContent=label==='Update available'?'Open to update':'Open app';
- $('note-'+app.id).textContent=(actual?'Running version observed. ':s.offline?'Comparing offline build only. ':'Local version not observable. ')+app.note;
-}
-function build(){
- for(const app of C.apps){
-  const card=document.createElement('article');card.className='app';
-  card.innerHTML='<div class="app-top"><div class="glyph" aria-hidden="true">'+(app.id==='balda'?'Б':'▤')+'</div><h2>'+app.name+'</h2><span id="status-'+app.id+'" class="pill neutral">Checking…</span></div><div class="versions"><div><span>Running version</span><strong id="run-'+app.id+'">Not observed</strong></div><div><span>Offline version</span><strong id="off-'+app.id+'">Not observed</strong></div><div><span>Published version</span><strong id="pub-'+app.id+'">Not verified</strong></div></div><div class="actions"><button id="open-'+app.id+'">Open app</button></div><p class="note" id="note-'+app.id+'"></p>';
-  $('apps').append(card);
-  $('open-'+app.id).addEventListener('click',()=>{
-   const s=state.get(app.id)||{}, local=running(app)||s.offline;
-   if(app.id==='balda'&&(!local||!s.latest||local!==s.latest)&&!confirm('Balda may automatically activate its published update when opened. Continue?'))return;
-   if(app.id==='cards'&&local&&s.latest&&local<s.latest&&!confirm('Open Card Editor to review and apply the update inside the app?'))return;
-   const w=window.open(app.url,'marks-'+app.id);
-   if(w)opened.set(app.id,w);else $('note-'+app.id).textContent='Your browser blocked the app window. Allow pop-ups for this site.';
-  });
+async function refreshAll(){await Promise.all([...frames.keys()].map(refresh))}
+function paint(){
+ $('statuses').replaceChildren();
+ let worst='green';
+ const rank={green:0,gray:1,amber:2,red:3};
+ const shell=element('div','');shell.className='status-card';
+ shell.append(element('h2','Mark’s Apps'),element('p','Running version '+(globalThis.MARKS_APPS_VERSION||'unknown')));
+ const shellState=shellFailure?'Update check failed':workerRegistration?.waiting?'Update pending':shellInfo?'Offline bundle '+shellInfo.selected:'Offline status unknown';
+ shell.append(element('p',shellState));$('statuses').append(shell);
+ if(shellFailure)worst='red';else if(workerRegistration?.waiting)worst='amber';
+ for(const m of C.modules){
+  const s=observed.get(m.id),c=s&&Date.now()-Date.parse(s.checked)<15000?
+   s.update==='failed'?'red':s.update==='pending'||s.update==='checking'?'amber':color[s.state]:'gray';
+  if(rank[c]>rank[worst])worst=c;
+  const box=element('div','');box.className='status-card';
+  box.append(element('h2',m.name),element('p',s?'Version '+s.version+' · '+s.state+' · updates '+s.update:'Status unknown'));
+  box.append(element('p',s?'Last checked '+new Date(s.checked).toLocaleString():'Open the module to check.'));
+  if(s?.sync)box.append(element('p','Sync: '+s.sync));
+  if(s?.lastSync)box.append(element('p','Last successful sync '+new Date(s.lastSync).toLocaleString()));
+  const open=element('button','Open '+m.name);open.onclick=()=>show(m.id);box.append(open);$('statuses').append(box);
  }
+ $('indicator').className=worst;$('indicator').setAttribute('aria-label','Overall status '+worst);
 }
-async function selfCheck(){
- const latest=await published(own);
- let info=null,waiting=null;
- if(registration){
-  try{await registration.update()}catch{}
-  info=await workerMessage(registration.active,'STATUS');
-  waiting=await workerMessage(registration.waiting,'STATUS');
- }
- const selected=C.valid(info?.selected);
- lastSelf={latest,info,waiting};
- $('self-version').textContent='Running version '+(version||'unknown');
- $('self-published').textContent=latest||'Not verified';
- $('self-offline').textContent=selected||'Not observed';
- setPill($('self-status'),C.status(version,latest));
- const ready=latest&&latest!==version&&(waiting?.build===latest||info?.build===latest);
- $('self-update').hidden=!(ready||(!registration&&latest&&latest!==version));
- $('rollback').hidden=!(info?.previous);
- $('self-note').textContent=registration?(ready?'Update ready. Your approval is required.':latest&&latest!==version?'Waiting for the new offline bundle.':'Launcher updates are independent of app data and versions.'):'Offline installation not available yet. Browser refresh may load a new version.';
+async function refreshShell(){
+ if(!workerRegistration?.active)return;
+ shellInfo=await workerInfo(workerRegistration.active,'STATUS');
+ const rollback=$('shellRollback');
+ if(rollback)rollback.hidden=!shellInfo?.versions?.some(v=>v<shellInfo.selected);
+ paint();
 }
-async function check(){
- if(busy)return;busy=true;$('check').disabled=true;
- $('connection').textContent='Checking published versions…';
- try{
-  await Promise.all([...C.apps.map(async app=>{const [latest,local]=await Promise.all([published(app),offline(app)]);state.set(app.id,{latest,offline:local});renderApp(app)}),selfCheck()]);
-  $('connection').textContent=navigator.onLine?'Network available':'Offline';
-  $('last').textContent='Checked '+new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
- }finally{busy=false;$('check').disabled=false}
-}
-let requested=false;
-$('self-update').onclick=async()=>{
- if(!confirm('Apply the published Launcher update?'))return;
- if(!registration){location.reload();return}
- const latest=lastSelf?.latest,w=registration.waiting;
- if(w&&(await workerMessage(w,'STATUS'))?.build===latest){
-  requested=true;await workerMessage(w,'ACTIVATE');setTimeout(()=>{if(requested){requested=false;$('self-note').textContent='Update not confirmed. Check again.'}},10000);
- }else if((await workerMessage(registration.active,'STATUS'))?.build===latest){
-  if((await workerMessage(registration.active,'USE_CURRENT'))?.ok)location.reload();
- }else await check();
+const rollback=element('button','Restore previous shell');rollback.id='shellRollback';rollback.hidden=true;
+rollback.onclick=async()=>{
+ await refreshAll();
+ if([...frames.keys()].some(id=>!observed.get(id)?.safe)){log('Shell','Finish editing or syncing before restoring.');return}
+ if(!confirm('Restore the previous application shell? User data will be retained.'))return;
+ const result=await workerInfo(workerRegistration?.active,'ROLLBACK');
+ if(result?.ok)location.reload();else{shellFailure=true;log('Shell','Previous bundle unavailable.');paint()}
 };
-$('rollback').onclick=async()=>{
- if(confirm('Restore the previous cached Launcher version? Other applications are not changed.')){
-  const result=await workerMessage(registration?.active,'ROLLBACK');
-  if(result?.ok)location.reload();else $('self-note').textContent='Previous build is not available.';
+$('settingsActions').append(rollback);
+for(const m of C.modules){
+ const b=element('button',m.name);b.dataset.id=m.id;b.onclick=()=>show(m.id);$('navigation').append(b);
+ if(m.id==='balda'){
+  const settings=element('button','Balda game options');
+  settings.onclick=()=>show(m.id);$('settingsActions').append(settings);
  }
-};
-$('check').onclick=check;
-window.addEventListener('focus',check);window.addEventListener('online',check);window.addEventListener('offline',check);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});
-setInterval(()=>{if(!document.hidden)check()},60000);setInterval(()=>C.apps.forEach(renderApp),1500);
-window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installEvent=e;$('install').hidden=false});
-$('install').onclick=async()=>{if(installEvent){await installEvent.prompt();installEvent=null;$('install').hidden=true}};
-async function init(){
- build();
- if('serviceWorker' in navigator){
-  navigator.serviceWorker.addEventListener('controllerchange',()=>{if(requested){requested=false;location.reload()}else check()});
-  try{registration=await navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'});registration.addEventListener('updatefound',()=>{const w=registration.installing;w?.addEventListener('statechange',()=>{if(w.state==='installed')setTimeout(check,500)})})}catch{}
+ if(m.id==='cards'){
+  const settings=element('button','Project Editor settings');
+  settings.onclick=async()=>{show(m.id);const f=frames.get(m.id);
+   if(f.dataset.ready==='yes')await request(m.id,'SETTINGS');
+   else f.addEventListener('load',()=>void request(m.id,'SETTINGS'),{once:true});
+  };$('settingsActions').append(settings);
  }
- await check();
 }
-init();
+$('settings').onclick=()=>show('settingsPanel');$('activity').onclick=()=>show('activityPanel');
+$('check').onclick=async()=>{
+ try{await workerRegistration?.update()}catch{log('Shell','Update check failed')}
+ await Promise.all([...frames.keys()].map(id=>request(id,'CHECK_UPDATES')));await refreshAll();await maybeActivate();
+};
+window.addEventListener('message',e=>{for(const [id,f] of frames)if(e.origin===location.origin&&e.source===f.contentWindow)f.dataset.ready='yes'});
+function measureHeader(){document.documentElement.style.setProperty('--header-height',document.querySelector('.shell-header').offsetHeight+'px')}
+if('ResizeObserver'in window)new ResizeObserver(measureHeader).observe(document.querySelector('.shell-header'));
+else window.addEventListener('resize',measureHeader);
+measureHeader();
+setInterval(()=>{if(!document.hidden){void refreshAll();void refreshShell();paint();void maybeActivate()}},4000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){void refreshAll();void maybeActivate()}});
+async function workerInfo(worker,type){
+ return new Promise(resolve=>{if(!worker)return resolve(null);
+  const ch=new MessageChannel(),timer=setTimeout(()=>{ch.port1.close();resolve(null)},2500);
+  ch.port1.onmessage=e=>{clearTimeout(timer);ch.port1.close();resolve(e.data)};
+  try{worker.postMessage({type},[ch.port2])}catch{clearTimeout(timer);resolve(null)}
+ });
+}
+async function maybeActivate(){
+ const w=workerRegistration?.waiting;
+ if(!w||activateRequested||document.hidden)return;
+ await refreshAll();
+ if([...frames.keys()].some(id=>!observed.get(id)?.safe))return;
+ const info=await workerInfo(w,'STATUS');
+ if(!info||activateRequested||workerRegistration.waiting!==w)return;
+ activateRequested=true;
+ const result=await workerInfo(w,'ACTIVATE');
+ if(!result?.ok)activateRequested=false;
+}
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.addEventListener('controllerchange',()=>{if(activateRequested)location.reload()});
+ navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>{
+  workerRegistration=reg;
+  reg.addEventListener('updatefound',()=>{const w=reg.installing;w?.addEventListener('statechange',()=>{
+   if(w.state==='installed'){shellFailure=false;void maybeActivate()}
+   if(w.state==='redundant'){shellFailure=true;log('Shell','Update download failed.');paint()}
+  })});
+  void maybeActivate();void refreshShell();
+  setInterval(()=>{if(!document.hidden&&navigator.onLine)reg.update().then(()=>{shellFailure=false;void maybeActivate()}).catch(()=>{shellFailure=true;paint()})},60000);
+ }).catch(()=>{shellFailure=true;log('Shell','Offline installation unavailable');paint()});
+}
+show('home');paint();

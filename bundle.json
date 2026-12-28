@@ -1,0 +1,14 @@
+{
+  "version": "20261228-1136",
+  "files": {
+    "index.html": "10f5ff685da4df282b577316e0887a9d8a39d6d7bf33c6ad1c2b9a47f2f4dfff",
+    "style.css": "ad9f0a3e51ad58c4470264fa7f2fc81df55b7bcbd13503a396f48e3a17c8bbc6",
+    "release.js": "26b5c81e75c32be27b54a95f9bcded18315bb1f1d26f9594b89525e7bdc9a0c1",
+    "core.js": "e21919d6766e2f6ee694c881282eb9158993fc7ea7ca030d1e5d819b5884ade8",
+    "app.js": "5497b1378868260132ee28007cc34cbfaf410dd8b6d7ede33564a183eb677b60",
+    "manifest.webmanifest": "58ef2f92197c060e43332665abfd1d975a539f7861536f016e3cdc6aaf364c8a",
+    "icon.png": "72f618833f56453cad8a310bbe39e0523ccb82c28a0fb0030712e8ff59ba1ce2",
+    "icon-192.png": "b376dfea22f09e9c832b79975a8426512b45138d5d23c7d0db98438664d15e13",
+    "icon.svg": "2fdb8603f6efb2c57cc9e454afd8e9ce08158e6f07cd9cd4a3d13afdd60d10dd"
+  }
+}

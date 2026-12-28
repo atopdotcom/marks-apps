@@ -1,48 +1,249 @@
-const {chromium}=require('playwright');
+// Local-only Chromium acceptance checks. No production URLs or credentials.
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http'),cp=require('node:child_process');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),http=require('node:http'),path=require('node:path');
+const root=process.env.MARKS_APPS_TEST_ROOT||path.resolve(__dirname,'..'),profile=fs.mkdtempSync(path.join(os.tmpdir(),'marks-audit-'));
+let baseline=false,cardNext=false,shellNext=false,cardCorrupt=false;
+const types={'.html':'text/html','.js':'text/javascript','.css':'text/css','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png','.svg':'image/svg+xml','.gz':'application/gzip','.txt':'text/plain'};
+const server=http.createServer((req,res)=>{
+ const u=new URL(req.url,'http://localhost');
+ const m=u.pathname.match(/^\/(marks-apps|balda|manuscript-cards)\/(.*)$/);
+ if(!m)return res.writeHead(404).end();
+ const base=path.join(root,baseline&&m[1]!=='marks-apps'?
+  'baseline/'+(m[1]==='balda'?'balda/docs':'card-editor'):
+  {'marks-apps':'shell',balda:'balda/docs','manuscript-cards':'card-editor'}[m[1]]);
+ const file=path.resolve(base,m[2]||'index.html');
+ if(!file.startsWith(base+path.sep))return res.writeHead(403).end();
+ fs.readFile(file,(err,b)=>{if(err)return res.writeHead(404).end();
+  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='release.js')b=Buffer.from(b.toString().replace('20261228-1136','20261228-1200'));
+  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='sw.js')b=Buffer.concat([b,Buffer.from('\n// Test release\n')]);
+  if(cardCorrupt&&m[1]==='manuscript-cards'&&m[2]==='model.js')b=Buffer.concat([b,Buffer.from('\n// Incomplete deployment\n')]);
+  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='bundle-hashes.json'){
+   const manifest=JSON.parse(b),crypto=require('node:crypto');
+   const release=fs.readFileSync(path.join(root,'card-editor','release.js'),'utf8').replace('20261228-1136','20261228-1200');
+   manifest.version='20261228-1200';manifest.files['./release.js']=crypto.createHash('sha256').update(release).digest('hex');b=Buffer.from(JSON.stringify(manifest));
+  }
+  if(shellNext&&m[1]==='marks-apps'){
+   const crypto=require('node:crypto');
+   if(m[2]==='release.js')b=Buffer.from(b.toString().replace('20261228-1136','20261228-1200'));
+   if(m[2]==='sw.js')b=Buffer.concat([b,Buffer.from('\n// Test release\n')]);
+   if(m[2]==='bundle.json'){
+    const manifest=JSON.parse(b);manifest.version='20261228-1200';
+    const release=fs.readFileSync(path.join(root,'shell','release.js'),'utf8').replace('20261228-1136','20261228-1200');
+    manifest.files['release.js']=crypto.createHash('sha256').update(release).digest('hex');b=Buffer.from(JSON.stringify(manifest));
+   }
+  }
+  res.writeHead(200,{'Content-Type':types[path.extname(file)]||'application/octet-stream'});res.end(b)});
+});
+function mockGitHub(w=globalThis){
+ const window=w,location=w.location;
+ if(!location.pathname.startsWith('/manuscript-cards/'))return;
+ const original=window.fetch.bind(window),db={head:'1'.repeat(40),tree:'2'.repeat(40),files:{},blobs:{},writes:0,slow:0,failNext:false,requests:[]};
+ const trees={[db.tree]:{}},commits={[db.head]:db.tree};let n=10;
+ const sha=()=> (++n).toString(16).padStart(40,'0');
+ const reply=(obj,status=200)=>new Response(JSON.stringify(obj),{status,headers:{'Content-Type':'application/json'}});
+ db.changeCard=patch=>{
+  const key=Object.keys(db.files).find(k=>k.includes('/cards/'));if(!key)throw Error('No synthetic card');
+  const blob=db.blobs[db.files[key]],bytes=Uint8Array.from(atob(blob.content),c=>c.charCodeAt(0));
+  const card=JSON.parse(new TextDecoder().decode(bytes));Object.assign(card,patch,{modified:new Date().toISOString()});
+  const data=new TextEncoder().encode(JSON.stringify(card)),id=sha();
+  db.blobs[id]={encoding:'base64',content:btoa(Array.from(data,x=>String.fromCharCode(x)).join(''))};
+  const tree=sha(),head=sha();trees[tree]={...db.files,[key]:id};commits[head]=tree;
+  db.head=head;db.tree=tree;db.files=trees[tree];
+ };
+ window.__mockGitHub=db;
+ window.fetch=async(input,options={})=>{
+  const u=new URL(typeof input==='string'?input:input.url,location.href);
+  if(u.origin!=='https://api.github.com')return original(input,options);
+  if(db.slow)await new Promise(r=>setTimeout(r,db.slow));
+  if(db.failNext){db.failNext=false;return reply({},503)}
+  const p=u.pathname.replace(/^\/repos\/test\/private/,'');const method=options.method||'GET',body=options.body?JSON.parse(options.body):null;
+  db.requests.push(method+' '+u.pathname);
+  if(p==='')return reply({private:true,visibility:'private',default_branch:'main'});
+  if(p==='/git/ref/heads/main')return reply({object:{sha:db.head}});
+  if(p.startsWith('/git/commits/')&&method==='GET')return reply({tree:{sha:commits[p.split('/').at(-1)]}});
+  if(p.startsWith('/git/trees/')&&method==='GET')return reply({truncated:false,tree:Object.entries(trees[p.split('/').at(-1)]||{}).map(([path,sha])=>({path,sha,type:'blob'}))});
+  if(p.startsWith('/git/blobs/')&&method==='GET')return reply(db.blobs[p.split('/').at(-1)]);
+  if(p==='/git/blobs'&&method==='POST'){const id=sha();db.blobs[id]={encoding:'base64',content:body.content};return reply({sha:id})}
+  if(p==='/git/trees'&&method==='POST'){const id=sha(),t={...trees[body.base_tree]};for(const e of body.tree){if(e.sha===null)delete t[e.path];else t[e.path]=e.sha}trees[id]=t;return reply({sha:id})}
+  if(p==='/git/commits'&&method==='POST'){const id=sha();commits[id]=body.tree;return reply({sha:id})}
+  if(p==='/git/refs/heads/main'&&method==='PATCH'){
+   if(body.force!==false)return reply({},422);
+   db.head=body.sha;db.tree=commits[db.head];db.files=trees[db.tree];db.writes++;return reply({object:{sha:db.head}});
+  }
+  return reply({},404);
+ };
+}
+const delay=n=>new Promise(r=>setTimeout(r,n));
 (async()=>{
- const root=__dirname, release=path.join(root,'release.js'), original=fs.readFileSync(release,'utf8');
- const server=http.createServer((req,res)=>{
-  const name=new URL(req.url,'http://localhost').pathname.slice(1)||'index.html';
-  const file=path.join(root,name);if(!fs.existsSync(file)||!fs.statSync(file).isFile()){res.writeHead(404);return res.end()}
-  const type=({'.js':'text/javascript','.html':'text/html','.css':'text/css','.svg':'image/svg+xml','.webmanifest':'application/manifest+json'})[path.extname(file)]||'text/plain';
-  res.writeHead(200,{'Content-Type':type,'Cache-Control':'no-store'});res.end(fs.readFileSync(file));
- });
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
- let browser;
- try {
-  browser=await chromium.launch({args:['--no-sandbox']});
-  const ctx=await browser.newContext({viewport:{width:375,height:812}});
-  await ctx.route('https://atopdotcom.github.io/**',r=>r.fulfill({status:200,headers:{'access-control-allow-origin':'*'},body:r.request().url().includes('/balda/')?'<meta name="balda-version" content="20261226-2226">':"globalThis.MANUSCRIPT_VERSION = '20261222-1542';"}));
-  const page=await ctx.newPage();
-  const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.goto('http://127.0.0.1:'+server.address().port+'/');
-  await page.waitForFunction(()=>document.getElementById('pub-balda').textContent==='20261226-2226');
-  await page.waitForFunction(()=>document.getElementById('pub-cards').textContent==='20261222-1542');
-  assert.equal(await page.locator('#run-cards').textContent(),'Not observed');
-  assert.equal(await page.locator('#status-cards').textContent(),'Local version unknown');
-  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
-  await page.evaluate(()=>navigator.serviceWorker.ready);
-  await page.waitForFunction(()=>!!navigator.serviceWorker.controller);
-  await page.getByRole('button',{name:'Check for updates'}).click();
-  await page.waitForFunction(()=>document.getElementById('self-offline').textContent==='20261227-1415');
-  await ctx.setOffline(true);await page.reload();await page.waitForSelector('#open-cards');
-  assert.match(await page.locator('#self-version').textContent(),/20261227-1415/);
-  await ctx.setOffline(false);
-  fs.writeFileSync(release,original.replace('20261227-1415','20261227-1416'));
-  await page.evaluate(async()=>{const r=await navigator.serviceWorker.getRegistration();await r.update()});
-  await page.getByRole('button',{name:'Check for updates'}).click();
-  await page.waitForFunction(()=>!document.getElementById('self-update').hidden,{},{timeout:15000});
-  assert.match(await page.locator('#self-version').textContent(),/20261227-1415/);
-  page.once('dialog',d=>d.accept());
-  await page.locator('#self-update').click();
-  await page.waitForFunction(()=>document.getElementById('self-version').textContent.includes('20261227-1416'),{},{timeout:15000});
-  await page.waitForFunction(()=>!document.getElementById('rollback').hidden);
-  page.once('dialog',d=>d.accept());
-  await page.locator('#rollback').click();
-  await page.waitForFunction(()=>document.getElementById('self-version').textContent.includes('20261227-1415'));
-  assert.deepEqual(errors,[]);
-  console.log('PASS: mobile layout, live markers (fixtures), unknown local state, offline reload, approval-gated self update, rollback');
- }finally{fs.writeFileSync(release,original);await browser?.close();server.close()}
+ const port=server.address().port,chrome=process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe';
+ const browser=cp.spawn(chrome,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
+ let browserErrors='';browser.stderr.on('data',b=>{browserErrors=(browserErrors+b).slice(-3000)});
+ let ws;
+ try{
+  let dp;for(let i=0;i<150;i++){try{dp=Number(fs.readFileSync(path.join(profile,'DevToolsActivePort'),'utf8').split('\n')[0]);break}catch{}await delay(100)}
+  if(!dp)throw Error('Chromium startup failed, exit '+browser.exitCode+': '+browserErrors);
+  const targets=await (await fetch('http://127.0.0.1:'+dp+'/json/list')).json();
+  ws=new WebSocket(targets.find(t=>t.type==='page').webSocketDebuggerUrl);
+  await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});
+  let seq=0;const pending=new Map(),exceptions=[];
+  ws.onmessage=({data})=>{const m=JSON.parse(data);if(m.id){const p=pending.get(m.id);pending.delete(m.id);m.error?p.reject(Error(m.error.message)):p.resolve(m.result)}else if(m.method==='Runtime.exceptionThrown')exceptions.push(m.params.exceptionDetails.text);else if(m.method==='ServiceWorker.workerErrorReported')console.error('Worker error',m.params.errorMessage)};
+  const send=(method,params={})=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}))});
+  const ev=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);return r.result.value};
+  async function wait(expr,label){for(let i=0;i<200;i++){try{if(await ev(expr))return}catch{}await delay(150)}throw Error('Timeout: '+label)}
+  await send('Runtime.enable');await send('Page.enable');await send('ServiceWorker.enable');
+  await send('Page.addScriptToEvaluateOnNewDocument',{source:'('+mockGitHub.toString()+')()'});
+  const origin='http://127.0.0.1:'+port;
+  baseline=true;
+  await send('Page.navigate',{url:origin+'/manuscript-cards/'});
+  await wait("typeof MANUSCRIPT_VERSION!=='undefined'&&MANUSCRIPT_VERSION==='20261227-1949'&&!!document.getElementById('newFolder')",'legacy cards');
+  await ev("navigator.serviceWorker.ready.then(()=>true)");
+  await ev("document.getElementById('newFolder').click();document.getElementById('folderName').value='Legacy';document.getElementById('folderForm').requestSubmit();document.getElementById('addCard').click();document.getElementById('cardText').value='Legacy writing';document.getElementById('cardText').dispatchEvent(new Event('input'));document.getElementById('saveCloseCard').click()");
+  baseline=false;
+  await ev("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
+  const activeVersion="(async()=>{const r=await navigator.serviceWorker.getRegistration();if(!r?.active)return '';return await new Promise(ok=>{const c=new MessageChannel(),t=setTimeout(()=>ok(''),1000);c.port1.onmessage=e=>{clearTimeout(t);ok(e.data.version)};r.active.postMessage({type:'GET_RELEASE'},[c.port2])})})()";
+  try{await wait("(async()=>await ("+activeVersion+")==='20261228-1136')()",'automatic card worker upgrade')}
+  catch(e){console.error('Worker diagnostic',await ev("(async()=>{const r=await navigator.serviceWorker.getRegistration();return {active:r?.active?.state,waiting:r?.waiting?.state,installing:r?.installing?.state,keys:await caches.keys()}})()"),'exceptions',exceptions);throw e}
+  await send('Page.reload');
+  await wait("typeof MANUSCRIPT_VERSION!=='undefined'&&MANUSCRIPT_VERSION==='20261228-1136'",'new card version');
+  assert.equal(await ev("JSON.parse(localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Legacy').cards[0].text"),'Legacy writing');
+  await ev("localStorage.removeItem('card-editor-v2');localStorage.removeItem('card-editor-sync-meta-v2')");
+  console.log('PASS legacy Card Editor upgrade and data preservation');
+  baseline=true;
+  await send('Page.navigate',{url:origin+'/balda/'});
+  await wait("typeof loaded!=='undefined'&&loaded&&typeof BALDA_OFFLINE!=='undefined'&&BALDA_OFFLINE.version==='20261227-1949'",'legacy Balda');
+  await ev("navigator.serviceWorker.ready.then(()=>true)");
+  await ev("(async()=>{store.added.push('синтетика');await save();return true})()");
+  baseline=false;
+  await ev("navigator.serviceWorker.register('./sw.js?v=20261228-1136',{updateViaCache:'none'}).then(()=>true)");
+  await wait("(async()=>{const r=await navigator.serviceWorker.getRegistration();return r?.active?.scriptURL.includes('20261228-1136')&&r.active.state==='activated'})()",'automatic Balda worker upgrade');
+  await send('Page.reload');
+  await wait("typeof loaded!=='undefined'&&loaded&&typeof BALDA_OFFLINE!=='undefined'&&BALDA_OFFLINE.version==='20261228-1136'",'new Balda version');
+  assert.equal(await ev("JSON.parse(localStorage.getItem('balda-events-v2')).added.includes('синтетика')"),true);
+  console.log('PASS legacy Balda upgrade and data preservation');
+  await send('Page.navigate',{url:'http://127.0.0.1:'+port+'/marks-apps/'});
+  await wait("!!document.querySelector('#navigation button')",'shell startup');
+  await ev("document.querySelectorAll('#navigation button')[1].click()");
+  const f="document.querySelector('iframe[title=\"Project Editor\"]').contentWindow";
+  await wait("!!"+f+".marksModule",'editor module');
+  await ev("("+mockGitHub.toString()+")("+f+")");
+  await ev(f+".document.getElementById('newFolder').click()");
+  await ev(f+".document.getElementById('folderName').value='Synthetic';"+f+".document.getElementById('folderForm').requestSubmit()");
+  await ev(f+".document.getElementById('addCard').click()");
+  await ev("(()=>{const w="+f+",t=w.document.getElementById('cardText');t.value='Synthetic text';t.dispatchEvent(new w.Event('input'))})()");
+  assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Synthetic text');
+  await ev(f+".document.getElementById('saveCloseCard').click()");
+  await ev(f+".document.getElementById('settingsOpen').click();"+f+".document.getElementById('repoInput').value='test/private';"+f+".document.getElementById('tokenInput').value='synthetic-only';"+f+".document.getElementById('connectSync').click()");
+  try{await wait(f+".__mockGitHub.writes>0",'private synthetic sync')}
+  catch(e){console.error('Synthetic sync diagnostics',await ev("JSON.stringify({details:"+f+".document.getElementById('syncDetails').textContent,status:"+f+".document.getElementById('saveStatus').textContent,requests:"+f+".__mockGitHub?.requests})"));throw e}
+  await wait("!"+f+".document.getElementById('syncNow').disabled",'sync completion');
+  const before=await ev("JSON.stringify([ "+f+".localStorage.getItem('card-editor-v2'),"+f+".localStorage.getItem('card-editor-sync-meta-v2'),"+f+".__mockGitHub.writes])");
+  await send('Page.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await ev(f+".document.getElementById('backupButton').click()");
+  await delay(300);
+  const after=await ev("JSON.stringify([ "+f+".localStorage.getItem('card-editor-v2'),"+f+".localStorage.getItem('card-editor-sync-meta-v2'),"+f+".__mockGitHub.writes])");
+  assert.equal(after,before,'Backup must not change data or write to GitHub');
+  await ev(f+".document.getElementById('settingsDialog').close()");
+  await ev(f+".document.querySelector('#cardGrid .card').click();"+f+".__mockGitHub.slow=120");
+  const writes=await ev(f+".__mockGitHub.writes");
+  const requestCount=await ev(f+".__mockGitHub.requests.length");
+  const edit=text=>"(()=>{const w="+f+",t=w.document.getElementById('cardText');t.value="+JSON.stringify(text)+";t.dispatchEvent(new w.Event('input'))})()";
+  await ev(edit('First slow edit'));
+  await wait(f+".__mockGitHub.requests.slice("+requestCount+").some(x=>x.startsWith('POST ')&&x.endsWith('/git/blobs'))",'slow write started');
+  await ev(edit('Edit during sync'));
+  await wait(f+".__mockGitHub.writes>="+(writes+2),'edits during sync acknowledged separately');
+  assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Edit during sync');
+  await ev(f+".__mockGitHub.slow=0;"+f+".document.getElementById('saveCloseCard').click()");
+  await wait("!"+f+".document.getElementById('syncNow').disabled",'slow sync finished');
+  await ev(f+".__mockGitHub.failNext=true;"+f+".document.getElementById('syncNow').click()");
+  await wait(f+".document.getElementById('saveStatus').textContent==='Sync failed'",'failed request');
+  await ev(f+".document.getElementById('syncNow').click()");
+  await wait(f+".document.getElementById('saveStatus').textContent==='Synced'",'retry completed');
+  console.log('PASS slow sync, edits during sync, failure and retry');
+  await send('Network.enable');
+  await send('Network.emulateNetworkConditions',{offline:true,latency:0,downloadThroughput:-1,uploadThroughput:-1});
+  await ev(f+".document.querySelector('#cardGrid .card').click()");
+  await ev(edit('Offline writing'));
+  await ev(f+".document.getElementById('saveCloseCard').click()");
+  assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Offline writing');
+  await wait(f+".document.getElementById('saveStatus').textContent.includes('Pending sync')",'offline pending');
+  await send('Network.emulateNetworkConditions',{offline:false,latency:0,downloadThroughput:-1,uploadThroughput:-1});
+  await wait(f+".document.getElementById('saveStatus').textContent==='Synced'",'reconnect sync');
+  console.log('PASS offline edit and reconnect');
+  for(const choice of ['remote','local']){
+   await ev(f+".document.querySelector('#cardGrid .card').click()");
+   await ev(f+".__mockGitHub.changeCard({text:'Remote "+choice+"',title:'Remote title'})");
+   await ev(edit('Local '+choice));
+   await ev(f+".document.getElementById('saveCloseCard').click()");
+   await wait(f+".document.getElementById('saveStatus').textContent==='Sync conflict'",'field conflict');
+   await ev(f+".document.getElementById('"+(choice==='remote'?'acceptRemote':'keepLocal')+"').click()");
+   await wait("!!"+f+".document.querySelector('dialog[open] form select')",'conflict chooser');
+   await ev("(()=>{const d="+f+".document.querySelector('dialog[open] form'),s=d.querySelector('select');s.value='"+choice+"';d.requestSubmit()})()");
+   await wait(f+".document.getElementById('saveStatus').textContent==='Synced'",'conflict resolved');
+   const actual=await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0]");
+   assert.equal(actual.text,(choice==='remote'?'Remote ':'Local ')+choice);
+   assert.equal(actual.title,'Remote title');
+  }
+  // Restore the synthetic text used by the subsequent update test.
+  await ev(f+".document.querySelector('#cardGrid .card').click()");
+  await ev(edit('Edit during sync'));
+  await ev(f+".document.getElementById('saveCloseCard').click()");
+  await wait(f+".document.getElementById('saveStatus').textContent==='Synced'",'final synthetic sync');
+  console.log('PASS conflict choices preserve independent fields');
+  await ev(f+".document.querySelector('#cardGrid .card').click()");
+  cardNext=true;
+  cardCorrupt=true;
+  await ev("(async()=>{const w="+f+",r=await w.navigator.serviceWorker.getRegistration();w.__failedInstall=false;r.addEventListener('updatefound',()=>{const s=r.installing;s.addEventListener('statechange',()=>{if(s.state==='redundant')w.__failedInstall=true})},{once:true});await r.update();return true})()");
+  await wait(f+".__failedInstall===true",'reject mismatched release');
+  assert.equal(await ev(f+".MANUSCRIPT_VERSION"),'20261228-1136');
+  cardCorrupt=false;
+  await ev(f+".navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
+  await wait("(async()=>!!(await "+f+".navigator.serviceWorker.getRegistration()).waiting)()",'waiting editor update');
+  assert.equal(await ev(f+".MANUSCRIPT_VERSION"),'20261228-1136','Update must wait for active editing');
+  await ev(f+".document.getElementById('saveCloseCard').click()");
+  await wait(f+".MANUSCRIPT_VERSION==='20261228-1200'",'automatic safe editor update');
+  assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Edit during sync');
+  console.log('PASS mismatched release rejected; automatic update waits for editing and preserves writing');
+  await ev("document.querySelector('#activity').click()");
+  await wait("document.querySelector('#statuses').textContent.includes('Project Editor')",'activity status');
+  console.log('PASS shell navigation, local editing, synthetic private sync, backup purity, activity');
+  await ev("document.querySelectorAll('#navigation button')[1].click()");
+  for(const width of [390,768,1024]){
+   await send('Emulation.setDeviceMetricsOverride',{width,height:width===768?1024:800,deviceScaleFactor:1,mobile:false});
+   const layout=await ev("(()=>{const w="+f+",d=w.document;return {width:d.documentElement.clientWidth,scroll:d.documentElement.scrollWidth,columns:w.getComputedStyle(d.getElementById('cardGrid')).gridTemplateColumns.split(' ').length,sticky:w.getComputedStyle(d.querySelector('.topbar')).position}})()");
+   assert.ok(layout.scroll<=layout.width+1,'Horizontal overflow at '+width);
+   assert.ok(layout.columns>=2,'Cramped card grid at '+width);
+   if(width===1024)assert.ok(layout.columns>=3,'Landscape should show at least three cards');
+   if(width===768||width===390)assert.equal(layout.columns,2,'Portrait card count');
+   assert.equal(layout.sticky,'sticky');
+   console.log('Layout',width,layout);
+  }
+  console.log('PASS responsive widths 390, 768, 1024');
+  await ev("document.querySelectorAll('#navigation button')[0].click()");
+  await wait("!!document.querySelector('iframe[title=\"Balda\"]').contentWindow.marksModule",'Balda module');
+  await wait("document.querySelector('iframe[title=\"Balda\"]').contentWindow.marksModule.status().state==='normal'",'Balda storage');
+  console.log('PASS Balda module startup and status');
+  await ev("document.querySelectorAll('#navigation button')[1].click()");
+  await ev(f+".document.querySelector('#cardGrid .card').click()");
+  shellNext=true;
+  await ev("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
+  await wait("(async()=>!!(await navigator.serviceWorker.getRegistration()).waiting)()",'waiting shell update');
+  assert.equal(await ev("MARKS_APPS_VERSION"),'20261228-1136');
+  await ev(f+".document.getElementById('saveCloseCard').click()");
+  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261228-1200'",'safe shell update');
+  await ev("window.confirm=()=>true;document.getElementById('settings').click()");
+  await wait("!document.getElementById('shellRollback').hidden",'shell rollback available');
+  await ev("document.getElementById('shellRollback').click()");
+  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261228-1136'",'shell rollback');
+  console.log('PASS shell update waits for editing and software rollback');
+  await send('Network.enable');
+  await send('Network.emulateNetworkConditions',{offline:true,latency:0,downloadThroughput:-1,uploadThroughput:-1});
+  await send('Page.reload');
+  await wait("!!document.querySelector('#navigation button')",'offline shell reload');
+  await ev("document.querySelectorAll('#navigation button')[1].click()");
+  await wait("!!document.querySelector('iframe[title=\"Project Editor\"]')?.contentWindow.marksModule",'offline editor');
+  assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Edit during sync');
+  console.log('PASS offline shell and editor reload');
+  assert.deepEqual(exceptions,[],'Uncaught page exceptions');
+ }finally{ws?.close();browser.kill();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
