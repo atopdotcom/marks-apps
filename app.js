@@ -1,6 +1,7 @@
 'use strict';
 const C=MarksCore,$=id=>document.getElementById(id),frames=new Map(),observed=new Map(),pending=new Map();
-let page='home',sequence=0,workerRegistration=null,activateRequested=false,shellInfo=null,shellFailure=false;
+const probes=new Map(),probeRuns=new Map();
+let page='home',sequence=0,workerRegistration=null,activateRequested=false,shellInfo=null,shellFailure=false,shellPhase="unknown",shellTarget=null;
 const color={normal:'green',pending:'amber',busy:'amber',error:'red',conflict:'red',unknown:'gray'};
 function element(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
 function addEventRow(entry){
@@ -55,32 +56,72 @@ async function refresh(id){
  if(s&&(!old||old.state!==s.state||old.update!==s.update))log(id,s.state+' · updates '+s.update);
  paint();
 }
-async function refreshAll(){await Promise.all([...frames.keys()].map(refresh))}
+async function loadProbe(m){
+  if(globalThis.MarksUpdateProbes?.[m.id])return globalThis.MarksUpdateProbes[m.id];
+  if(probes.has(m.id))return probes.get(m.id);
+  const task=new Promise(resolve=>{
+   const script=document.createElement('script');script.src=new URL(m.path+'update-probe.js',location.href).href;
+   script.onload=()=>resolve(globalThis.MarksUpdateProbes?.[m.id]||null);
+   script.onerror=()=>{script.remove();resolve(null)};document.head.append(script);
+  });
+  probes.set(m.id,task);const p=await task;if(!p)probes.delete(m.id);return p;
+ }
+ async function checkUnopened(m){
+  if(frames.has(m.id))return;
+  if(probeRuns.has(m.id))return probeRuns.get(m.id);
+  const task=(async()=>{
+   const p=await loadProbe(m);if(!p)return;
+   await p.check(raw=>{
+    if(frames.has(m.id))return;
+    const s=C.validate(raw,m.id);if(!s)return;
+    const old=observed.get(m.id);observed.set(m.id,{...s,checked:new Date().toISOString(),probe:true});
+    if(!old||old.phase!==s.phase||old.targetVersion!==s.targetVersion)log(m.id,s.phase+(s.targetVersion?' · '+s.targetVersion:''));
+    paint();
+   });
+  })().finally(()=>probeRuns.delete(m.id));
+  probeRuns.set(m.id,task);return task;
+ }
+ async function checkModules(){
+  await Promise.all(C.modules.map(m=>frames.has(m.id)?request(m.id,'CHECK_UPDATES'):checkUnopened(m)));
+  await refreshAll();
+ }
+ async function refreshAll(){await Promise.all([...frames.keys()].map(refresh))}
+function phaseLine(phase,target){
+ const line=element('p','');line.className='update-phase';
+ if(C.isUpdatingPhase(phase)){
+  const spinner=element('span','');spinner.className='activity-spinner';spinner.setAttribute('aria-hidden','true');line.append(spinner);
+ }
+ line.append(document.createTextNode('Phase: '+phase+(target?' · Target '+target:'')));return line;
+}
 function paint(){
  $('statuses').replaceChildren();
  let worst='green';
  const rank={green:0,gray:1,amber:2,red:3};
  const shell=element('div','');shell.className='status-card';
  shell.append(element('h2','Mark’s Apps'),element('p','Running version '+(globalThis.MARKS_APPS_VERSION||'unknown')));
- const shellState=shellFailure?'Update check failed':workerRegistration?.waiting?'Update pending':shellInfo?'Offline bundle '+shellInfo.selected:'Offline status unknown';
- shell.append(element('p',shellState));$('statuses').append(shell);
+ const shellState=shellFailure?'Update check failed':shellInfo?'Offline bundle '+shellInfo.selected:'Offline status unknown';
+ shell.append(element('p',shellState),phaseLine(shellPhase,shellTarget));$('statuses').append(shell);
  if(shellFailure)worst='red';else if(workerRegistration?.waiting)worst='amber';
  for(const m of C.modules){
   const s=observed.get(m.id),c=s&&Date.now()-Date.parse(s.checked)<15000?
    s.update==='failed'?'red':s.update==='pending'||s.update==='checking'?'amber':color[s.state]:'gray';
   if(rank[c]>rank[worst])worst=c;
   const box=element('div','');box.className='status-card';
-  box.append(element('h2',m.name),element('p',s?'Version '+s.version+' · '+s.state+' · updates '+s.update:'Status unknown'));
+  box.append(element('h2',m.name),element('p',s?(s.probe?'Installed ':'Running ')+(s.version||'unknown')+' · updates '+s.update:'Status unknown'));
+  if(s)box.append(phaseLine(s.phase,s.targetVersion));
   box.append(element('p',s?'Last checked '+new Date(s.checked).toLocaleString():'Open the module to check.'));
   if(s?.sync)box.append(element('p','Sync: '+s.sync));
   if(s?.lastSync)box.append(element('p','Last successful sync '+new Date(s.lastSync).toLocaleString()));
   const open=element('button','Open '+m.name);open.onclick=()=>show(m.id);box.append(open);$('statuses').append(box);
  }
- $('indicator').className=worst;$('indicator').setAttribute('aria-label','Overall status '+worst);
+ const working=C.isUpdatingPhase(shellPhase)||[...observed.values()].some(s=>s&&Date.now()-Date.parse(s.checked)<15000&&C.isUpdatingPhase(s.phase));
+ const indicator=$('indicator');indicator.className=working?'activity-spinner':worst;
+ indicator.textContent=working?'':'●';indicator.setAttribute('aria-label',working?'Update in progress':'Overall status '+worst);
 }
 async function refreshShell(){
  if(!workerRegistration?.active)return;
  shellInfo=await workerInfo(workerRegistration.active,'STATUS');
+ if(shellInfo?.selected===globalThis.MARKS_APPS_VERSION&&!workerRegistration.waiting&&!workerRegistration.installing){shellPhase='current';shellTarget=null}
  const rollback=$('shellRollback');
  if(rollback)rollback.hidden=!shellInfo?.versions?.some(v=>v<shellInfo.selected);
  paint();
@@ -110,8 +151,8 @@ for(const m of C.modules){
 }
 $('settings').onclick=()=>show('settingsPanel');$('activity').onclick=()=>show('activityPanel');
 $('check').onclick=async()=>{
- try{await workerRegistration?.update()}catch{log('Shell','Update check failed')}
- await Promise.all([...frames.keys()].map(id=>request(id,'CHECK_UPDATES')));await refreshAll();await maybeActivate();
+ try{shellPhase='checking';paint();await workerRegistration?.update()}catch{shellPhase=navigator.onLine?'failed':'offline';log('Shell','Update check failed')}
+ await checkModules();await maybeActivate();
 };
 window.addEventListener('message',e=>{for(const [id,f] of frames)if(e.origin===location.origin&&e.source===f.contentWindow)f.dataset.ready='yes'});
 function measureHeader(){document.documentElement.style.setProperty('--header-height',document.querySelector('.shell-header').offsetHeight+'px')}
@@ -130,11 +171,13 @@ async function workerInfo(worker,type){
 async function maybeActivate(){
  const w=workerRegistration?.waiting;
  if(!w||activateRequested||document.hidden)return;
+ const info=await workerInfo(w,'STATUS');
+ if(info){shellTarget=info.version; shellPhase='waiting';paint()}
  await refreshAll();
  if([...frames.keys()].some(id=>!observed.get(id)?.safe))return;
- const info=await workerInfo(w,'STATUS');
+ shellPhase='verifying';paint();
  if(!info||activateRequested||workerRegistration.waiting!==w)return;
- activateRequested=true;
+ activateRequested=true;shellPhase='installing';paint();
  const result=await workerInfo(w,'ACTIVATE');
  if(!result?.ok)activateRequested=false;
 }
@@ -142,12 +185,14 @@ if('serviceWorker' in navigator){
  navigator.serviceWorker.addEventListener('controllerchange',()=>{if(activateRequested)location.reload()});
  navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>{
   workerRegistration=reg;
-  reg.addEventListener('updatefound',()=>{const w=reg.installing;w?.addEventListener('statechange',()=>{
+  reg.addEventListener('updatefound',()=>{const w=reg.installing;shellPhase='downloading';paint();w?.addEventListener('statechange',()=>{
    if(w.state==='installed'){shellFailure=false;void maybeActivate()}
-   if(w.state==='redundant'){shellFailure=true;log('Shell','Update download failed.');paint()}
+   if(w.state==='redundant'){shellFailure=true;shellPhase='failed';log('Shell','Update download failed.');paint()}
   })});
   void maybeActivate();void refreshShell();
   setInterval(()=>{if(!document.hidden&&navigator.onLine)reg.update().then(()=>{shellFailure=false;void maybeActivate()}).catch(()=>{shellFailure=true;paint()})},60000);
  }).catch(()=>{shellFailure=true;log('Shell','Offline installation unavailable');paint()});
 }
-show('home');paint();
+window.addEventListener('online',()=>void checkModules());
+ setInterval(()=>{if(!document.hidden&&navigator.onLine)void checkModules()},60000);
+ show('home');paint();void checkModules();

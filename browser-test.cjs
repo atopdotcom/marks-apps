@@ -2,33 +2,34 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http'),cp=require('node:child_process');
 const assert=require('node:assert/strict');
 const root=process.env.MARKS_APPS_TEST_ROOT||path.resolve(__dirname,'..'),profile=fs.mkdtempSync(path.join(os.tmpdir(),'marks-audit-'));
-let baseline=false,cardNext=false,shellNext=false,cardCorrupt=false;
+let baseline=false,cardNext=false,shellNext=false,cardCorrupt=false,cardProbeNext=false;
 const types={'.html':'text/html','.js':'text/javascript','.css':'text/css','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png','.svg':'image/svg+xml','.gz':'application/gzip','.txt':'text/plain'};
 const server=http.createServer((req,res)=>{
+ const cardTarget=cardProbeNext?'20261229-1600':'20261229-1500';
  const u=new URL(req.url,'http://localhost');
  const m=u.pathname.match(/^\/(marks-apps|balda|manuscript-cards)\/(.*)$/);
  if(!m)return res.writeHead(404).end();
  const base=path.join(root,baseline&&m[1]!=='marks-apps'?
-  'baseline/'+(m[1]==='balda'?'balda/docs':'card-editor'):
-  {'marks-apps':'shell',balda:'balda/docs','manuscript-cards':'card-editor'}[m[1]]);
+  'test-fixtures/baseline/'+(m[1]==='balda'?'balda/docs':'card-editor'):
+  {'marks-apps':'marks-apps',balda:'balda/docs','manuscript-cards':'manuscript-cards'}[m[1]]);
  const file=path.resolve(base,m[2]||'index.html');
  if(!file.startsWith(base+path.sep))return res.writeHead(403).end();
  fs.readFile(file,(err,b)=>{if(err)return res.writeHead(404).end();
-  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='release.js')b=Buffer.from(b.toString().replace('20261228-1136','20261228-1200'));
-  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='sw.js')b=Buffer.concat([b,Buffer.from('\n// Test release\n')]);
+  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='release.js')b=Buffer.from(b.toString().replace('20261229-1421',cardTarget));
+  if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='sw.js')b=Buffer.concat([b,Buffer.from('\n// Test release '+cardTarget+'\n')]);
   if(cardCorrupt&&m[1]==='manuscript-cards'&&m[2]==='model.js')b=Buffer.concat([b,Buffer.from('\n// Incomplete deployment\n')]);
   if(cardNext&&m[1]==='manuscript-cards'&&m[2]==='bundle-hashes.json'){
    const manifest=JSON.parse(b),crypto=require('node:crypto');
-   const release=fs.readFileSync(path.join(root,'card-editor','release.js'),'utf8').replace('20261228-1136','20261228-1200');
-   manifest.version='20261228-1200';manifest.files['./release.js']=crypto.createHash('sha256').update(release).digest('hex');b=Buffer.from(JSON.stringify(manifest));
+   const release=fs.readFileSync(path.join(root,'manuscript-cards','release.js'),'utf8').replace('20261229-1421',cardTarget);
+   manifest.version=cardTarget;manifest.files['./release.js']=crypto.createHash('sha256').update(release).digest('hex');b=Buffer.from(JSON.stringify(manifest));
   }
   if(shellNext&&m[1]==='marks-apps'){
    const crypto=require('node:crypto');
-   if(m[2]==='release.js')b=Buffer.from(b.toString().replace('20261228-1136','20261228-1200'));
+   if(m[2]==='release.js')b=Buffer.from(b.toString().replace('20261229-1421','20261229-1500'));
    if(m[2]==='sw.js')b=Buffer.concat([b,Buffer.from('\n// Test release\n')]);
    if(m[2]==='bundle.json'){
-    const manifest=JSON.parse(b);manifest.version='20261228-1200';
-    const release=fs.readFileSync(path.join(root,'shell','release.js'),'utf8').replace('20261228-1136','20261228-1200');
+    const manifest=JSON.parse(b);manifest.version='20261229-1500';
+    const release=fs.readFileSync(path.join(root,'marks-apps','release.js'),'utf8').replace('20261229-1421','20261229-1500');
     manifest.files['release.js']=crypto.createHash('sha256').update(release).digest('hex');b=Buffer.from(JSON.stringify(manifest));
    }
   }
@@ -102,10 +103,10 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   baseline=false;
   await ev("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
   const activeVersion="(async()=>{const r=await navigator.serviceWorker.getRegistration();if(!r?.active)return '';return await new Promise(ok=>{const c=new MessageChannel(),t=setTimeout(()=>ok(''),1000);c.port1.onmessage=e=>{clearTimeout(t);ok(e.data.version)};r.active.postMessage({type:'GET_RELEASE'},[c.port2])})})()";
-  try{await wait("(async()=>await ("+activeVersion+")==='20261228-1136')()",'automatic card worker upgrade')}
+  try{await wait("(async()=>await ("+activeVersion+")==='20261229-1421')()",'automatic card worker upgrade')}
   catch(e){console.error('Worker diagnostic',await ev("(async()=>{const r=await navigator.serviceWorker.getRegistration();return {active:r?.active?.state,waiting:r?.waiting?.state,installing:r?.installing?.state,keys:await caches.keys()}})()"),'exceptions',exceptions);throw e}
   await send('Page.reload');
-  await wait("typeof MANUSCRIPT_VERSION!=='undefined'&&MANUSCRIPT_VERSION==='20261228-1136'",'new card version');
+  await wait("typeof MANUSCRIPT_VERSION!=='undefined'&&MANUSCRIPT_VERSION==='20261229-1421'",'new card version');
   assert.equal(await ev("JSON.parse(localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Legacy').cards[0].text"),'Legacy writing');
   await ev("localStorage.removeItem('card-editor-v2');localStorage.removeItem('card-editor-sync-meta-v2')");
   console.log('PASS legacy Card Editor upgrade and data preservation');
@@ -115,14 +116,21 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   await ev("navigator.serviceWorker.ready.then(()=>true)");
   await ev("(async()=>{store.added.push('синтетика');await save();return true})()");
   baseline=false;
-  await ev("navigator.serviceWorker.register('./sw.js?v=20261228-1136',{updateViaCache:'none'}).then(()=>true)");
-  await wait("(async()=>{const r=await navigator.serviceWorker.getRegistration();return r?.active?.scriptURL.includes('20261228-1136')&&r.active.state==='activated'})()",'automatic Balda worker upgrade');
+  await ev("navigator.serviceWorker.register('./sw.js?v=20261229-1421',{updateViaCache:'none'}).then(()=>true)");
+  await wait("(async()=>{const r=await navigator.serviceWorker.getRegistration();return r?.active?.scriptURL.includes('20261229-1421')&&r.active.state==='activated'})()",'automatic Balda worker upgrade');
   await send('Page.reload');
-  await wait("typeof loaded!=='undefined'&&loaded&&typeof BALDA_OFFLINE!=='undefined'&&BALDA_OFFLINE.version==='20261228-1136'",'new Balda version');
+  await wait("typeof loaded!=='undefined'&&loaded&&typeof BALDA_OFFLINE!=='undefined'&&BALDA_OFFLINE.version==='20261229-1421'",'new Balda version');
   assert.equal(await ev("JSON.parse(localStorage.getItem('balda-events-v2')).added.includes('синтетика')"),true);
   console.log('PASS legacy Balda upgrade and data preservation');
   await send('Page.navigate',{url:'http://127.0.0.1:'+port+'/marks-apps/'});
   await wait("!!document.querySelector('#navigation button')",'shell startup');
+  await wait("observed.get('balda')?.phase==='current'&&observed.get('cards')?.phase==='current'",'unopened module checks');
+  assert.equal(await ev("document.querySelectorAll('#frames iframe').length"),0);
+  const activity=await ev("(()=>{const saved=observed.get('cards'),balda=observed.get('balda'),phase=shellPhase;shellPhase='current';observed.set('balda',{...balda,phase:'current'});observed.set('cards',{...saved,phase:'downloading',checked:new Date().toISOString()});paint();const spinning=document.getElementById('indicator').classList.contains('activity-spinner')&&getComputedStyle(document.getElementById('indicator')).animationName==='activity-spin'&&!!document.querySelector('#statuses .activity-spinner');observed.set('cards',{...saved,phase:'current'});paint();const stopped=!document.getElementById('indicator').classList.contains('activity-spinner');observed.set('cards',saved);observed.set('balda',balda);shellPhase=phase;paint();return {spinning,stopped}})()");
+  assert.deepEqual(activity,{spinning:true,stopped:true});
+  console.log('PASS visible activity spinner starts and stops with update phases');
+  console.log('PASS startup checks both unopened modules without opening editors');
+
   await ev("document.querySelectorAll('#navigation button')[1].click()");
   const f="document.querySelector('iframe[title=\"Project Editor\"]').contentWindow";
   await wait("!!"+f+".marksModule",'editor module');
@@ -195,13 +203,13 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   cardCorrupt=true;
   await ev("(async()=>{const w="+f+",r=await w.navigator.serviceWorker.getRegistration();w.__failedInstall=false;r.addEventListener('updatefound',()=>{const s=r.installing;s.addEventListener('statechange',()=>{if(s.state==='redundant')w.__failedInstall=true})},{once:true});await r.update();return true})()");
   await wait(f+".__failedInstall===true",'reject mismatched release');
-  assert.equal(await ev(f+".MANUSCRIPT_VERSION"),'20261228-1136');
+  assert.equal(await ev(f+".MANUSCRIPT_VERSION"),'20261229-1421');
   cardCorrupt=false;
   await ev(f+".navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
   await wait("(async()=>!!(await "+f+".navigator.serviceWorker.getRegistration()).waiting)()",'waiting editor update');
-  assert.equal(await ev(f+".MANUSCRIPT_VERSION"),'20261228-1136','Update must wait for active editing');
+  assert.equal(await ev(f+".MANUSCRIPT_VERSION"),'20261229-1421','Update must wait for active editing');
   await ev(f+".document.getElementById('saveCloseCard').click()");
-  await wait(f+".MANUSCRIPT_VERSION==='20261228-1200'",'automatic safe editor update');
+  await wait(f+".MANUSCRIPT_VERSION==='20261229-1500'",'automatic safe editor update');
   assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Edit during sync');
   console.log('PASS mismatched release rejected; automatic update waits for editing and preserves writing');
   await ev("document.querySelector('#activity').click()");
@@ -210,7 +218,9 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   await ev("document.querySelectorAll('#navigation button')[1].click()");
   for(const width of [390,768,1024]){
    await send('Emulation.setDeviceMetricsOverride',{width,height:width===768?1024:800,deviceScaleFactor:1,mobile:false});
+   await ev("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))");
    const layout=await ev("(()=>{const w="+f+",d=w.document;return {width:d.documentElement.clientWidth,scroll:d.documentElement.scrollWidth,columns:w.getComputedStyle(d.getElementById('cardGrid')).gridTemplateColumns.split(' ').length,sticky:w.getComputedStyle(d.querySelector('.topbar')).position}})()");
+   console.log('Measured layout',width,layout);
    assert.ok(layout.scroll<=layout.width+1,'Horizontal overflow at '+width);
    assert.ok(layout.columns>=2,'Cramped card grid at '+width);
    if(width===1024)assert.ok(layout.columns>=3,'Landscape should show at least three cards');
@@ -228,13 +238,13 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   shellNext=true;
   await ev("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
   await wait("(async()=>!!(await navigator.serviceWorker.getRegistration()).waiting)()",'waiting shell update');
-  assert.equal(await ev("MARKS_APPS_VERSION"),'20261228-1136');
+  assert.equal(await ev("MARKS_APPS_VERSION"),'20261229-1421');
   await ev(f+".document.getElementById('saveCloseCard').click()");
-  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261228-1200'",'safe shell update');
+  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261229-1500'",'safe shell update');
   await ev("window.confirm=()=>true;document.getElementById('settings').click()");
   await wait("!document.getElementById('shellRollback').hidden",'shell rollback available');
   await ev("document.getElementById('shellRollback').click()");
-  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261228-1136'",'shell rollback');
+  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261229-1421'",'shell rollback');
   console.log('PASS shell update waits for editing and software rollback');
   await send('Network.enable');
   await send('Network.emulateNetworkConditions',{offline:true,latency:0,downloadThroughput:-1,uploadThroughput:-1});
@@ -244,6 +254,12 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   await wait("!!document.querySelector('iframe[title=\"Project Editor\"]')?.contentWindow.marksModule",'offline editor');
   assert.equal(await ev("JSON.parse("+f+".localStorage.getItem('card-editor-v2')).folders.find(f=>f.name==='Synthetic').cards[0].text"),'Edit during sync');
   console.log('PASS offline shell and editor reload');
+  await send('Network.emulateNetworkConditions',{offline:false,latency:0,downloadThroughput:-1,uploadThroughput:-1});
+  cardProbeNext=true;shellNext=false;
+  await send('Page.navigate',{url:origin+'/marks-apps/'});
+  await wait("typeof observed!=='undefined'&&observed.get('cards')?.phase==='current'&&observed.get('cards')?.version==='20261229-1600'",'unopened card update activation');
+  assert.equal(await ev("document.querySelectorAll('#frames iframe').length"),0);
+  console.log('PASS unopened module safely activates verified update without opening editor');
   assert.deepEqual(exceptions,[],'Uncaught page exceptions');
  }finally{ws?.close();browser.kill();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

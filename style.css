@@ -7,3 +7,8 @@ main>section{max-width:900px;margin:auto;padding:20px}h1,h2{line-height:1.2}ifra
 [hidden]{display:none!important}.status-card{background:white;border:1px solid #c7d6ce;border-radius:12px;padding:12px;margin:12px 0}
 .green{color:#257247}.amber{color:#a66500}.red{color:#b22222}.gray{color:#68766e}#settingsActions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
 @media(max-width:600px){.shell-header strong{width:100%}.shell-header nav{flex-basis:100%}.shell-header{gap:5px}.shell-header button{padding:6px 10px;font-size:.9rem}}
+
+.update-phase{display:flex;align-items:center;gap:8px}
+.activity-spinner{display:inline-block;flex:none;width:1em;height:1em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;color:#a66500;animation:activity-spin .8s linear infinite}
+@keyframes activity-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.activity-spinner{animation:none}}
