@@ -25,11 +25,11 @@ const server=http.createServer((req,res)=>{
   }
   if(shellNext&&m[1]==='marks-apps'){
    const crypto=require('node:crypto');
-   if(m[2]==='release.js')b=Buffer.from(b.toString().replace('20261229-1421','20261229-1500'));
+  if(m[2]==='release.js')b=Buffer.from(b.toString().replace('20261230-1656','20261230-1700'));
    if(m[2]==='sw.js')b=Buffer.concat([b,Buffer.from('\n// Test release\n')]);
    if(m[2]==='bundle.json'){
-    const manifest=JSON.parse(b);manifest.version='20261229-1500';
-    const release=fs.readFileSync(path.join(root,'marks-apps','release.js'),'utf8').replace('20261229-1421','20261229-1500');
+   const manifest=JSON.parse(b);manifest.version='20261230-1700';
+   const release=fs.readFileSync(path.join(root,'marks-apps','release.js'),'utf8').replace('20261230-1656','20261230-1700');
     manifest.files['release.js']=crypto.createHash('sha256').update(release).digest('hex');b=Buffer.from(JSON.stringify(manifest));
    }
   }
@@ -116,16 +116,20 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   await ev("navigator.serviceWorker.ready.then(()=>true)");
   await ev("(async()=>{store.added.push('синтетика');await save();return true})()");
   baseline=false;
-  await ev("navigator.serviceWorker.register('./sw.js?v=20261229-1421',{updateViaCache:'none'}).then(()=>true)");
-  await wait("(async()=>{const r=await navigator.serviceWorker.getRegistration();return r?.active?.scriptURL.includes('20261229-1421')&&r.active.state==='activated'})()",'automatic Balda worker upgrade');
+  await ev("navigator.serviceWorker.register('./sw.js?v=20261230-1604',{updateViaCache:'none'}).then(()=>true)");
+  await wait("(async()=>{const r=await navigator.serviceWorker.getRegistration();return r?.active?.scriptURL.includes('20261230-1604')&&r.active.state==='activated'})()",'automatic Balda worker upgrade');
   await send('Page.reload');
-  await wait("typeof loaded!=='undefined'&&loaded&&typeof BALDA_OFFLINE!=='undefined'&&BALDA_OFFLINE.version==='20261229-1421'",'new Balda version');
+  await wait("typeof loaded!=='undefined'&&loaded&&typeof BALDA_OFFLINE!=='undefined'&&BALDA_OFFLINE.version==='20261230-1604'",'new Balda version');
   assert.equal(await ev("JSON.parse(localStorage.getItem('balda-events-v2')).added.includes('синтетика')"),true);
   console.log('PASS legacy Balda upgrade and data preservation');
   await send('Page.navigate',{url:'http://127.0.0.1:'+port+'/marks-apps/'});
   await wait("!!document.querySelector('#navigation button')",'shell startup');
   await wait("observed.get('balda')?.phase==='current'&&observed.get('cards')?.phase==='current'",'unopened module checks');
   assert.equal(await ev("document.querySelectorAll('#frames iframe').length"),0);
+  const repeated=await ev("(async()=>{await checkModules();const count=historyEntries.length;await checkModules();return {before:count,after:historyEntries.length,details:C.versionDetails(observed.get('balda'))}})()");
+  assert.equal(repeated.after,repeated.before,'Unchanged checks must not add activity entries');
+  assert.equal(repeated.details.local,repeated.details.available);
+  assert.equal(repeated.details.comparison,'Версии совпадают.');
   const activity=await ev("(()=>{const saved=observed.get('cards'),balda=observed.get('balda'),phase=shellPhase;shellPhase='current';observed.set('balda',{...balda,phase:'current'});observed.set('cards',{...saved,phase:'downloading',checked:new Date().toISOString()});paint();const spinning=document.getElementById('indicator').classList.contains('activity-spinner')&&getComputedStyle(document.getElementById('indicator')).animationName==='activity-spin'&&!!document.querySelector('#statuses .activity-spinner');observed.set('cards',{...saved,phase:'current'});paint();const stopped=!document.getElementById('indicator').classList.contains('activity-spinner');observed.set('cards',saved);observed.set('balda',balda);shellPhase=phase;paint();return {spinning,stopped}})()");
   assert.deepEqual(activity,{spinning:true,stopped:true});
   console.log('PASS visible activity spinner starts and stops with update phases');
@@ -238,13 +242,13 @@ const delay=n=>new Promise(r=>setTimeout(r,n));
   shellNext=true;
   await ev("navigator.serviceWorker.getRegistration().then(r=>r.update()).then(()=>true)");
   await wait("(async()=>!!(await navigator.serviceWorker.getRegistration()).waiting)()",'waiting shell update');
-  assert.equal(await ev("MARKS_APPS_VERSION"),'20261229-1421');
+  assert.equal(await ev("MARKS_APPS_VERSION"),'20261230-1656');
   await ev(f+".document.getElementById('saveCloseCard').click()");
-  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261229-1500'",'safe shell update');
+  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261230-1700'",'safe shell update');
   await ev("window.confirm=()=>true;document.getElementById('settings').click()");
   await wait("!document.getElementById('shellRollback').hidden",'shell rollback available');
   await ev("document.getElementById('shellRollback').click()");
-  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261229-1421'",'shell rollback');
+  await wait("typeof MARKS_APPS_VERSION!=='undefined'&&MARKS_APPS_VERSION==='20261230-1656'",'shell rollback');
   console.log('PASS shell update waits for editing and software rollback');
   await send('Network.enable');
   await send('Network.emulateNetworkConditions',{offline:true,latency:0,downloadThroughput:-1,uploadThroughput:-1});

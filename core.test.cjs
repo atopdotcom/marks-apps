@@ -24,3 +24,26 @@ test('activity indicator follows actual update phases',()=>{
  for(const p of ['checking','downloading','verifying','installing'])assert.equal(C.isUpdatingPhase(p),true);
  for(const p of ['waiting','current','offline','failed','unknown'])assert.equal(C.isUpdatingPhase(p),false);
 });
+
+test('version details distinguish browser, running tab and published release',()=>{
+ const s={probe:true,version:null,targetVersion:'20261230-1604',phase:'unknown',update:'unknown',versionReason:'unregistered'};
+ let d=C.versionDetails(s);
+ assert.equal(d.local,'Не определена');assert.equal(d.available,s.targetVersion);
+ assert.match(d.comparison,/регистрации/);
+ assert.match(C.versionDetails({...s,versionReason:'noReply'}).comparison,/не сообщила/);
+ d=C.versionDetails({...s,version:'20261229-1421'});
+ assert.equal(d.localLabel,'Установлена в этом браузере');assert.match(d.comparison,/новее локальной/);
+ d=C.versionDetails({...s,probe:false,version:'20261230-1604',targetVersion:null,phase:'current',update:'current'});
+ assert.equal(d.localLabel,'Запущена в этой вкладке');assert.equal(d.available,d.local);assert.match(d.comparison,/совпадают/);
+ assert.match(C.versionDetails({...s,version:'20261230-1700'}).comparison,/новее версии на сервере/);
+ assert.equal(C.versionDetails({...s,version:'20261230-1700',targetVersion:null,phase:'offline'}).available,'Не определена');
+});
+
+test('periodic checks do not create results and unchanged outcomes have stable keys',()=>{
+ const s={version:null,targetVersion:'20261230-1604',phase:'unknown',update:'unknown',state:'unknown',versionReason:'unregistered'};
+ assert.equal(C.resultKey({...s,phase:'checking',update:'checking'}),null);
+ assert.equal(C.resultKey({...s,phase:'downloading'}),null);
+ assert.equal(C.resultKey(s),C.resultKey({...s,checked:'later'}));
+ assert.notEqual(C.resultKey(s),C.resultKey({...s,version:'20261230-1604'}));
+ assert.notEqual(C.resultKey(s),C.resultKey({...s,versionReason:'noReply'}));
+});
